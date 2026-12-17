@@ -1,0 +1,43 @@
+# Run at home after using the pendrive on another computer.
+# Reports tool files that were changed or removed and any file that should not be there.
+# Usage: .\check-pendrive.ps1 -DriveLetter D
+
+param(
+    [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z]$')][string]$DriveLetter
+)
+
+$ErrorActionPreference = 'Stop'
+
+$sourceDirectory = Join-Path $PSScriptRoot 'pendrive'
+$expectedHashesFile = Join-Path $PSScriptRoot 'integrity\expected-hashes.json'
+$driveRoot = "$($DriveLetter.ToUpper()):\"
+
+. (Join-Path $PSScriptRoot 'scripts\manifest.ps1')
+
+function Read-ExpectedHashes {
+    if (-not (Test-Path -LiteralPath $expectedHashesFile)) {
+        throw "No reference hashes at $expectedHashesFile. Run deploy.ps1 first."
+    }
+    $hashes = [ordered]@{}
+    $parsed = Get-Content -LiteralPath $expectedHashesFile -Raw | ConvertFrom-Json
+    foreach ($property in $parsed.PSObject.Properties) {
+        $hashes[$property.Name] = $property.Value
+    }
+    return $hashes
+}
+
+$expectedHashes = Read-ExpectedHashes
+$managedPaths = [string[]]@($expectedHashes.Keys)
+$actualHashes = Get-ManagedFileHashes -DriveRoot $driveRoot -RelativePaths $managedPaths
+
+$findings = @(Compare-FileHashes -Expected $expectedHashes -Actual $actualHashes | Where-Object { $_.Status -ne 'OK' })
+$findings += @(Find-UnexpectedFiles -DriveRoot $driveRoot -ManagedRelativePaths $managedPaths)
+
+if ($findings.Count -eq 0) {
+    Write-Host 'Pendrive OK: all tool files match, no unexpected files.' -ForegroundColor Green
+    exit 0
+}
+
+Write-Host 'Pendrive needs attention:' -ForegroundColor Red
+$findings | Format-Table -AutoSize | Out-String | Write-Host
+exit 1
