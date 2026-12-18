@@ -9,6 +9,12 @@ $IgnoredRelativePaths = @(
     'System Volume Information'
 )
 
+# Readable only by the system, so not listed and not checked at all. Nothing runs from it.
+$SystemRelativePaths = @('System Volume Information')
+
+$DriveRootDisplayName = '(drive root)'
+$UnreadableHashValue = 'UNREADABLE'
+
 # Written only while a session runs and deleted when it ends cleanly. Found at home, each one
 # means an interrupted session or a planted file (e.g. a config\ with hooks), so it is reported.
 $SessionRelativePaths = @(
@@ -54,7 +60,13 @@ function Get-ManagedFileHashes {
     foreach ($relativePath in $RelativePaths) {
         $fullPath = Join-Path $DriveRoot $relativePath
         if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-            $hashes[$relativePath] = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
+            try {
+                $hashes[$relativePath] = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash
+            }
+            catch {
+                # A file that cannot be read counts as changed, not as a crash of the check.
+                $hashes[$relativePath] = $UnreadableHashValue
+            }
         }
         else {
             $hashes[$relativePath] = $null
@@ -74,7 +86,7 @@ function Compare-FileHashes {
         if ($null -eq $Actual[$relativePath]) {
             $status = 'MISSING'
         }
-        elseif ($Actual[$relativePath] -ne $Expected[$relativePath]) {
+        elseif (($Actual[$relativePath] -eq $UnreadableHashValue) -or ($Actual[$relativePath] -ne $Expected[$relativePath])) {
             $status = 'MODIFIED'
         }
         [pscustomobject]@{ RelativePath = $relativePath; Status = $status }
@@ -112,22 +124,109 @@ function Find-SessionLeftovers {
     }
 }
 
+# The tool never sets permissions, so every entry below the drive root only inherits them.
+# A deny entry anywhere (also on the root) or an own entry below the root was set on purpose:
+# it can hide files from this check or stop config.enc from being saved.
+# Returns the finding status, or $null when the permissions look like a fresh copy.
+function Get-PermissionStatus {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [bool]$IsDriveRoot = $false
+    )
+
+    try {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    }
+    catch {
+        return 'UNREADABLE'
+    }
+    if ((-not $IsDriveRoot) -and $acl.AreAccessRulesProtected) {
+        return 'PERMISSIONS'
+    }
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Deny) {
+            return 'PERMISSIONS'
+        }
+        if ((-not $IsDriveRoot) -and (-not $rule.IsInherited)) {
+            return 'PERMISSIONS'
+        }
+    }
+    return $null
+}
+
+function New-Finding {
+    param(
+        [Parameter(Mandatory = $true)][string]$RelativePath,
+        [Parameter(Mandatory = $true)][string]$Status
+    )
+    return [pscustomobject]@{ RelativePath = $RelativePath; Status = $Status }
+}
+
+# Own recursion instead of Get-ChildItem -Recurse -ErrorAction SilentlyContinue: a folder that cannot
+# be listed must be a finding, not silently skipped, and links must be reported, not followed.
+function Find-UnexpectedEntries {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string]$DriveRoot,
+        [Parameter(Mandatory = $true)][string[]]$ManagedRelativePaths
+    )
+
+    try {
+        $entryPaths = [System.IO.Directory]::GetFileSystemEntries($Directory)
+    }
+    catch {
+        $relativeDirectory = Get-RelativePath -FullPath ($Directory.TrimEnd('\') + '\') -Root $DriveRoot
+        if (-not $relativeDirectory) {
+            $relativeDirectory = $DriveRootDisplayName
+        }
+        New-Finding -RelativePath $relativeDirectory.TrimEnd('\') -Status 'UNREADABLE'
+        return
+    }
+    foreach ($entryPath in $entryPaths) {
+        $relativePath = Get-RelativePath -FullPath $entryPath -Root $DriveRoot
+        if (Test-IsUnderPath -RelativePath $relativePath -Path $SystemRelativePaths) {
+            continue
+        }
+        try {
+            $attributes = [System.IO.File]::GetAttributes($entryPath)
+        }
+        catch {
+            New-Finding -RelativePath $relativePath -Status 'UNREADABLE'
+            continue
+        }
+        # Checked also for config.enc and session paths, whose content is not listed.
+        $permissionStatus = Get-PermissionStatus -Path $entryPath
+        if ($null -ne $permissionStatus) {
+            New-Finding -RelativePath $relativePath -Status $permissionStatus
+        }
+        if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            New-Finding -RelativePath $relativePath -Status 'LINK'
+            continue
+        }
+        # Session paths are reported once by Find-SessionLeftovers.
+        if ((Test-IsUnderPath -RelativePath $relativePath -Path $IgnoredRelativePaths) -or (Test-IsSessionPath -RelativePath $relativePath)) {
+            continue
+        }
+        if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            Find-UnexpectedEntries -Directory $entryPath -DriveRoot $DriveRoot -ManagedRelativePaths $ManagedRelativePaths
+            continue
+        }
+        if ($ManagedRelativePaths -notcontains $relativePath) {
+            New-Finding -RelativePath $relativePath -Status 'UNEXPECTED'
+        }
+    }
+}
+
+# Reports files that should not be there, links, unreadable folders and changed permissions.
 function Find-UnexpectedFiles {
     param(
         [Parameter(Mandatory = $true)][string]$DriveRoot,
         [Parameter(Mandatory = $true)][string[]]$ManagedRelativePaths
     )
 
-    # SilentlyContinue: System Volume Information is not readable without admin rights.
-    $allFiles = Get-ChildItem -LiteralPath $DriveRoot -Recurse -Force -File -ErrorAction SilentlyContinue
-    foreach ($file in $allFiles) {
-        $relativePath = Get-RelativePath -FullPath $file.FullName -Root $DriveRoot
-        # Session paths are reported once by Find-SessionLeftovers.
-        if ((Test-IsUnderPath -RelativePath $relativePath -Path $IgnoredRelativePaths) -or
-            (Test-IsSessionPath -RelativePath $relativePath) -or
-            ($ManagedRelativePaths -contains $relativePath)) {
-            continue
-        }
-        [pscustomobject]@{ RelativePath = $relativePath; Status = 'UNEXPECTED' }
+    $rootStatus = Get-PermissionStatus -Path $DriveRoot -IsDriveRoot $true
+    if ($null -ne $rootStatus) {
+        New-Finding -RelativePath $DriveRootDisplayName -Status $rootStatus
     }
+    Find-UnexpectedEntries -Directory $DriveRoot -DriveRoot $DriveRoot -ManagedRelativePaths $ManagedRelativePaths
 }

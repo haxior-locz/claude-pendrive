@@ -104,10 +104,12 @@ function Request-NewVaultKeys {
 
 # Returns $true when config\ is encrypted (or absent) and deleted, $false when unencrypted files remain.
 # Never asks for input: it also runs in the finally block after Ctrl+C, where a prompt could be cut off.
+# -IsRecovery: config\ is left by an interrupted session, so only the token and history are taken from it.
 function Close-TrustedConfig {
     param(
         [Parameter(Mandatory = $true)][hashtable]$SessionPaths,
-        [Parameter(Mandatory = $true)][hashtable]$Keys
+        [Parameter(Mandatory = $true)][hashtable]$Keys,
+        [switch]$IsRecovery
     )
 
     if (-not (Test-Path -LiteralPath $SessionPaths.ConfigDirectory)) {
@@ -116,16 +118,26 @@ function Close-TrustedConfig {
     try {
         Write-LauncherInfo 'Encrypting the saved login...'
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        $savedFileCount = Protect-ConfigFolder -ConfigDirectory $SessionPaths.ConfigDirectory -VaultPath $SessionPaths.VaultFile -Keys $Keys
-        Write-LauncherInfo "Encrypted $savedFileCount files in $(Format-ElapsedSeconds -Stopwatch $stopwatch)."
+        if ($IsRecovery) {
+            $recoveredNames = Protect-RecoveredConfig -ConfigDirectory $SessionPaths.ConfigDirectory -VaultPath $SessionPaths.VaultFile -OpenFlagPath $SessionPaths.OpenConfigFlag -Keys $Keys
+            Write-LauncherInfo "Kept from the interrupted session: $(@($recoveredNames) -join ', '). Other changes made in it (settings, plugins) were dropped."
+        }
+        else {
+            $savedFileCount = Protect-ConfigFolder -ConfigDirectory $SessionPaths.ConfigDirectory -VaultPath $SessionPaths.VaultFile -Keys $Keys -OpenFlagPath $SessionPaths.OpenConfigFlag
+            Write-LauncherInfo "Encrypted $savedFileCount files in $(Format-ElapsedSeconds -Stopwatch $stopwatch)."
+        }
     }
     catch {
-        Write-LauncherError "Could not encrypt the saved login: $($_.Exception.Message) It stays unencrypted until the next start."
+        Write-LauncherError "Could not encrypt the saved login: $($_.Exception.Message) It stays unencrypted on the pendrive. See 'Could not encrypt the saved login' in README.md."
         return $false
     }
     # From here config.enc is the complete copy, so leftovers of config\ may simply be deleted.
-    if (Test-Path -LiteralPath $SessionPaths.OpenConfigFlag -PathType Leaf) {
-        Remove-Item -LiteralPath $SessionPaths.OpenConfigFlag -Force
+    # A flag that cannot be deleted stays valid for the new config.enc, so the next start recovers cleanly.
+    try {
+        Remove-OpenConfigFlag -Path $SessionPaths.OpenConfigFlag
+    }
+    catch {
+        Write-LauncherWarning "Could not delete $($SessionPaths.OpenConfigFlag): $($_.Exception.Message) The next start deletes it."
     }
     if (-not (Remove-PortableDirectory -Path $SessionPaths.ConfigDirectory -PortableRoot $SessionPaths.PortableRoot)) {
         Write-LauncherWarning "Encrypted, but some unencrypted files in $($SessionPaths.ConfigDirectory) are still in use. The next start deletes them."
@@ -180,12 +192,19 @@ function Initialize-TrustedVault {
     }
     elseif ($plainConfigState -eq $PlainConfigUnsaved) {
         Write-LauncherInfo 'Found an unencrypted saved login from an interrupted session. Encrypting it now.'
-        Close-TrustedConfig -SessionPaths $SessionPaths -Keys $keys | Out-Null
+        Close-TrustedConfig -SessionPaths $SessionPaths -Keys $keys -IsRecovery | Out-Null
     }
 
     # Unpacking over leftovers would mix old and new files, and an unsaved folder would be overwritten.
     if (Test-Path -LiteralPath $SessionPaths.ConfigDirectory) {
         Write-LauncherError "Could not secure the unencrypted files in $($SessionPaths.ConfigDirectory), not starting. Close programs that may use them and start again."
+        exit 1
+    }
+    try {
+        Assert-VaultWritable -VaultPath $SessionPaths.VaultFile -OpenFlagPath $SessionPaths.OpenConfigFlag
+    }
+    catch {
+        Write-LauncherError "Cannot write $($SessionPaths.VaultFile) ($($_.Exception.Message)), not starting: the login could not be encrypted again on exit. Run check-pendrive.ps1 at home, its permissions may have been changed."
         exit 1
     }
     return $keys
@@ -212,7 +231,15 @@ function Open-TrustedConfig {
             exit 1
         }
     }
-    Write-OpenConfigFlag -Path $SessionPaths.OpenConfigFlag -VaultPath $SessionPaths.VaultFile -Keys $Keys
+    try {
+        Write-OpenConfigFlag -Path $SessionPaths.OpenConfigFlag -VaultPath $SessionPaths.VaultFile -Keys $Keys
+    }
+    catch {
+        # Without a flag the unpacked token could not be recovered, so it must not stay on the pendrive.
+        Write-LauncherError "Could not write $($SessionPaths.OpenConfigFlag): $($_.Exception.Message) config.enc is unchanged, not starting."
+        Remove-PortableDirectory -Path $SessionPaths.ConfigDirectory -PortableRoot $SessionPaths.PortableRoot | Out-Null
+        exit 1
+    }
 }
 
 # A junction or symlink in place of config\, config.enc, config.open or config.enc.new would make
@@ -266,7 +293,17 @@ if (Test-IsExistingLink -Path $sessionPaths.SessionLockFile) {
     Write-LauncherError "$($sessionPaths.SessionLockFile) is a link to another place, not starting. Delete it and run check-pendrive.ps1 at home."
     exit 1
 }
-$sessionLock = Lock-PortableSession -LockPath $sessionPaths.SessionLockFile
+if (Test-Path -LiteralPath $sessionPaths.SessionLockFile -PathType Container) {
+    Write-LauncherError "$($sessionPaths.SessionLockFile) is a folder instead of a file, not starting. Delete it and run check-pendrive.ps1 at home."
+    exit 1
+}
+try {
+    $sessionLock = Lock-PortableSession -LockPath $sessionPaths.SessionLockFile
+}
+catch [System.UnauthorizedAccessException] {
+    Write-LauncherError "No permission to write $($sessionPaths.SessionLockFile), not starting. Run check-pendrive.ps1 at home: its permissions may have been changed."
+    exit 1
+}
 if (($null -eq $sessionLock) -or (Test-ClaudeSessionRunning -ClaudeExecutable $sessionPaths.ClaudeExecutable)) {
     Write-LauncherError 'Claude Code from this pendrive is already running in another window. Exit it first.'
     exit 1

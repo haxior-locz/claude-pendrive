@@ -34,26 +34,33 @@ function Get-VaultTag {
     if (-not (Test-Path -LiteralPath $VaultPath -PathType Leaf)) {
         return , ([byte[]]@())
     }
-    $vaultBytes = [System.IO.File]::ReadAllBytes($VaultPath)
-    if ($vaultBytes.Length -lt $HmacSizeBytes) {
+    return , (Get-VaultTagFromBytes -VaultBytes ([System.IO.File]::ReadAllBytes($VaultPath)))
+}
+
+function Get-VaultTagFromBytes {
+    param([byte[]]$VaultBytes)
+
+    if (($null -eq $VaultBytes) -or ($VaultBytes.Length -lt $HmacSizeBytes)) {
         return , ([byte[]]@())
     }
     $tag = New-Object byte[] $HmacSizeBytes
-    [Array]::Copy($vaultBytes, $vaultBytes.Length - $HmacSizeBytes, $tag, 0, $HmacSizeBytes)
+    [Array]::Copy($VaultBytes, $VaultBytes.Length - $HmacSizeBytes, $tag, 0, $HmacSizeBytes)
     return , $tag
 }
 
-# Random nonce + MAC over label, nonce and the vault tag, made with the vault MAC key.
+# Random nonce + one MAC per vault tag, made with the vault MAC key over label, nonce and tag.
 # Only someone who knows the password can make one.
 function New-OpenFlagBytes {
     param(
-        [byte[]]$VaultTag,
+        [byte[]]$CurrentVaultTag,
+        [byte[]]$NextVaultTag,
         [Parameter(Mandatory = $true)][hashtable]$Keys
     )
 
     $nonce = New-RandomBytes -Count $OpenFlagNonceSizeBytes
-    $mac = Get-OpenFlagMac -Nonce $nonce -VaultTag $VaultTag -Keys $Keys
-    return , ([byte[]]($nonce + $mac))
+    $currentMac = Get-OpenFlagMac -Nonce $nonce -VaultTag $CurrentVaultTag -Keys $Keys
+    $nextMac = Get-OpenFlagMac -Nonce $nonce -VaultTag $NextVaultTag -Keys $Keys
+    return , ([byte[]]($nonce + $currentMac + $nextMac))
 }
 
 function Get-OpenFlagMac {
@@ -75,24 +82,62 @@ function Test-OpenFlagBytes {
         [Parameter(Mandatory = $true)][hashtable]$Keys
     )
 
-    if (($null -eq $FlagBytes) -or ($FlagBytes.Length -ne ($OpenFlagNonceSizeBytes + $HmacSizeBytes))) {
+    if (($null -eq $FlagBytes) -or ($FlagBytes.Length -ne ($OpenFlagNonceSizeBytes + $OpenFlagMacCount * $HmacSizeBytes))) {
         return $false
     }
     $nonce = New-Object byte[] $OpenFlagNonceSizeBytes
     [Array]::Copy($FlagBytes, 0, $nonce, 0, $OpenFlagNonceSizeBytes)
     $expectedMac = Get-OpenFlagMac -Nonce $nonce -VaultTag $VaultTag -Keys $Keys
-    return (Test-MacMatches -ExpectedMac $expectedMac -Bytes $FlagBytes -Offset $OpenFlagNonceSizeBytes)
+    for ($macIndex = 0; $macIndex -lt $OpenFlagMacCount; $macIndex++) {
+        $offset = $OpenFlagNonceSizeBytes + $macIndex * $HmacSizeBytes
+        if (Test-MacMatches -ExpectedMac $expectedMac -Bytes $FlagBytes -Offset $offset) {
+            return $true
+        }
+    }
+    return $false
 }
 
+# Without -NextVaultTag the flag is signed twice for the current config.enc (right after unpacking).
 function Write-OpenConfigFlag {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$VaultPath,
-        [Parameter(Mandatory = $true)][hashtable]$Keys
+        [Parameter(Mandatory = $true)][hashtable]$Keys,
+        [byte[]]$NextVaultTag
     )
 
-    $flagBytes = New-OpenFlagBytes -VaultTag (Get-VaultTag -VaultPath $VaultPath) -Keys $Keys
+    if (Test-IsExistingLink -Path $Path) {
+        throw "Refusing to write $Path`: it is a link to another place."
+    }
+    $currentVaultTag = Get-VaultTag -VaultPath $VaultPath
+    if ($null -eq $NextVaultTag) {
+        $NextVaultTag = $currentVaultTag
+    }
+    $flagBytes = New-OpenFlagBytes -CurrentVaultTag $currentVaultTag -NextVaultTag $NextVaultTag -Keys $Keys
     [System.IO.File]::WriteAllBytes($Path, $flagBytes)
+}
+
+# Zeroes the flag before deleting it: on NTFS a file this small lives inside the file table and
+# could be recovered after a plain delete, then replayed together with an old copy of config.enc.
+function Remove-OpenConfigFlag {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Writing zeros through a link would change a file elsewhere. A link left here makes the next start refuse.
+    if ((Test-IsExistingLink -Path $Path) -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) {
+        return
+    }
+    # Shared: a virus scanner reading the freshly written flag must not make the exit fail.
+    $sharing = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, $sharing)
+    try {
+        $zeros = New-Object byte[] $stream.Length
+        $stream.Write($zeros, 0, $zeros.Length)
+        $stream.Flush($true)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    Remove-Item -LiteralPath $Path -Force
 }
 
 # Own recursion instead of Get-ChildItem -Recurse: in Windows PowerShell 5.1 that walks into
@@ -227,19 +272,140 @@ function Remove-PendingVaultFile {
     }
 }
 
+# With -OpenFlagPath the flag is re-signed for the old and the new config.enc before the swap:
+# a session cut between the swap and deleting the flag is then still recognised as interrupted.
+function Save-ConfigVault {
+    param(
+        [Parameter(Mandatory = $true)][byte[]]$ZipBytes,
+        [Parameter(Mandatory = $true)][string]$VaultPath,
+        [Parameter(Mandatory = $true)][hashtable]$Keys,
+        [string]$OpenFlagPath
+    )
+
+    $vaultBytes = Protect-VaultBytes -PlainBytes $ZipBytes -Keys $Keys
+    if ($OpenFlagPath) {
+        Write-OpenConfigFlag -Path $OpenFlagPath -VaultPath $VaultPath -Keys $Keys -NextVaultTag (Get-VaultTagFromBytes -VaultBytes $vaultBytes)
+    }
+    Save-VaultFile -VaultBytes $vaultBytes -Path $VaultPath
+}
+
 function Protect-ConfigFolder {
     param(
         [Parameter(Mandatory = $true)][string]$ConfigDirectory,
         [Parameter(Mandatory = $true)][string]$VaultPath,
-        [Parameter(Mandatory = $true)][hashtable]$Keys
+        [Parameter(Mandatory = $true)][hashtable]$Keys,
+        [string]$OpenFlagPath
     )
 
     $sourceFiles = Get-ConfigFilesToSave -ConfigDirectory $ConfigDirectory
     $zipBytes = ConvertTo-ZipBytes -SourceDirectory $ConfigDirectory -SourceFiles $sourceFiles
-    $vaultBytes = Protect-VaultBytes -PlainBytes $zipBytes -Keys $Keys
-    Save-VaultFile -VaultBytes $vaultBytes -Path $VaultPath
+    Save-ConfigVault -ZipBytes $zipBytes -VaultPath $VaultPath -Keys $Keys -OpenFlagPath $OpenFlagPath
     # The launcher prints it: a growing count explains a slow start.
     return $sourceFiles.Count
+}
+
+# Paths of the recovered files that config\ holds as plain files (no links).
+function Get-RecoveredConfigFiles {
+    param([Parameter(Mandatory = $true)][string]$ConfigDirectory)
+
+    $rootPath = $ConfigDirectory.TrimEnd('\')
+    if (Test-IsReparsePoint -Path $rootPath) {
+        throw "Refusing to read $rootPath`: it is a link to another folder."
+    }
+    $recoveredFiles = [ordered]@{}
+    foreach ($entryName in $RecoveredConfigEntries) {
+        $filePath = Join-Path $rootPath ($entryName.Replace('/', '\'))
+        if ((Test-Path -LiteralPath $filePath -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $filePath))) {
+            $recoveredFiles[$entryName] = $filePath
+        }
+    }
+    return $recoveredFiles
+}
+
+# The saved archive with only the recovered files replaced by their copies from config\.
+function New-RecoveredZipBytes {
+    param(
+        [Parameter(Mandatory = $true)][byte[]]$SavedZipBytes,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$RecoveredFiles
+    )
+
+    $savedStream = New-Object System.IO.MemoryStream (, $SavedZipBytes)
+    $outputStream = New-Object System.IO.MemoryStream
+    try {
+        $savedArchive = [System.IO.Compression.ZipArchive]::new($savedStream, [System.IO.Compression.ZipArchiveMode]::Read)
+        $outputArchive = [System.IO.Compression.ZipArchive]::new($outputStream, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($entry in $savedArchive.Entries) {
+                # For these names config\ is the truth: a token deleted by /logout must not come back.
+                # -contains compares case-insensitively, like Windows file names.
+                if ($RecoveredConfigEntries -contains $entry.FullName) {
+                    continue
+                }
+                $copiedEntry = $outputArchive.CreateEntry($entry.FullName, [System.IO.Compression.CompressionLevel]::Optimal)
+                $sourceEntryStream = $entry.Open()
+                $copiedEntryStream = $copiedEntry.Open()
+                try {
+                    $sourceEntryStream.CopyTo($copiedEntryStream)
+                }
+                finally {
+                    $copiedEntryStream.Dispose()
+                    $sourceEntryStream.Dispose()
+                }
+            }
+            foreach ($entryName in $RecoveredFiles.Keys) {
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $outputArchive, $RecoveredFiles[$entryName], $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+        }
+        finally {
+            $outputArchive.Dispose()
+            $savedArchive.Dispose()
+        }
+        return , $outputStream.ToArray()
+    }
+    finally {
+        $outputStream.Dispose()
+        $savedStream.Dispose()
+    }
+}
+
+# Interrupted session: keeps the last config.enc and takes from config\ only the login token and the
+# prompt history. Settings, hooks, plugins and MCP servers changed in that session are dropped.
+# Returns the names of the files taken from config\.
+function Protect-RecoveredConfig {
+    param(
+        [Parameter(Mandatory = $true)][string]$ConfigDirectory,
+        [Parameter(Mandatory = $true)][string]$VaultPath,
+        [Parameter(Mandatory = $true)][string]$OpenFlagPath,
+        [Parameter(Mandatory = $true)][hashtable]$Keys
+    )
+
+    $recoveredFiles = Get-RecoveredConfigFiles -ConfigDirectory $ConfigDirectory
+    $savedZipBytes = Unprotect-VaultBytes -VaultBytes ([System.IO.File]::ReadAllBytes($VaultPath)) -Keys $Keys
+    $zipBytes = New-RecoveredZipBytes -SavedZipBytes $savedZipBytes -RecoveredFiles $recoveredFiles
+    Save-ConfigVault -ZipBytes $zipBytes -VaultPath $VaultPath -Keys $Keys -OpenFlagPath $OpenFlagPath
+    return @($recoveredFiles.Keys)
+}
+
+# Rewrites config.enc with its own bytes, the same steps as the save on exit. Run before unpacking:
+# permissions planted on config.enc or its folder would otherwise surface only on exit, with the
+# token already unencrypted on the pendrive. Without config.enc it tries a pending file instead.
+# The flag is written on open and before every save, so it is checked the same way; this also deletes
+# a stale flag left without config\. Links in place of both files are refused earlier by the launcher.
+function Assert-VaultWritable {
+    param(
+        [Parameter(Mandatory = $true)][string]$VaultPath,
+        [Parameter(Mandatory = $true)][string]$OpenFlagPath
+    )
+
+    [System.IO.File]::WriteAllBytes($OpenFlagPath, [byte[]]@())
+    Remove-OpenConfigFlag -Path $OpenFlagPath
+    if (Test-Path -LiteralPath $VaultPath -PathType Leaf) {
+        Save-VaultFile -VaultBytes ([System.IO.File]::ReadAllBytes($VaultPath)) -Path $VaultPath
+        return
+    }
+    [System.IO.File]::WriteAllBytes($VaultPath + $PendingVaultFileSuffix, [byte[]]@())
+    Remove-PendingVaultFile -VaultPath $VaultPath
 }
 
 function Unprotect-ConfigFolder {

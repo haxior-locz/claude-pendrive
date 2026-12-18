@@ -24,8 +24,17 @@ $PendingVaultFileSuffix = '.new'
 # Holds a random value signed with the key from the password, so a config\ planted by another computer
 # is never taken for an interrupted session and encrypted over the real saved login.
 $OpenConfigFlagFileName = 'config.open'
-$OpenFlagLabel = 'claude-pendrive config.open v1'
+$OpenFlagLabel = 'claude-pendrive config.open v2'
 $OpenFlagNonceSizeBytes = 32
+# One MAC for the config.enc that was unpacked and one for the config.enc about to replace it,
+# so a session cut right after the save is still recognised as interrupted.
+$OpenFlagMacCount = 2
+
+# The only files taken from config\ when an interrupted session is recovered; everything else comes
+# from the last config.enc. An old config.enc with its old config.open can be put back on the drive,
+# so config\ next to a valid flag may still hold planted settings, hooks, plugins or MCP servers
+# (.claude.json holds MCP servers too). Zip entry names, with forward slashes.
+$RecoveredConfigEntries = @('.credentials.json', 'history.jsonl')
 # Held open with no sharing for the whole launcher run: a second launcher started while the first
 # is still encrypting on exit would otherwise delete its half-written config.enc.new.
 $SessionLockFileName = 'session.lock'
@@ -66,7 +75,8 @@ $MinPasswordLength = 6
 
 # What a plain config\ folder found at start means.
 $PlainConfigMissing = 'Missing'
-# Interrupted session: the signed flag proves config\ was unpacked by this tool with this password.
+# Interrupted session: the signed flag proves config\ was unpacked by this tool with this password
+# (from this or an older config.enc), so only the token and history are taken from it.
 $PlainConfigUnsaved = 'Unsaved'
 # No flag: config.enc was written and only deleting config\ failed, so config.enc is the complete copy.
 $PlainConfigAlreadySaved = 'AlreadySaved'

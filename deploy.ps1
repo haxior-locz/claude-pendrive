@@ -66,6 +66,11 @@ function Save-ExpectedHashes {
     if ($missing.Count -gt 0) {
         throw "Copy incomplete, missing on drive: $($missing -join ', ')"
     }
+    # A reference value of UNREADABLE would later match an unreadable file on the drive and pass the check.
+    $unreadable = @($hashes.Keys | Where-Object { $hashes[$_] -eq $UnreadableHashValue })
+    if ($unreadable.Count -gt 0) {
+        throw "Could not read on drive (another program may hold them, try again): $($unreadable -join ', ')"
+    }
 
     $hashesDirectory = Split-Path $expectedHashesFile -Parent
     if (-not (Test-Path -LiteralPath $hashesDirectory)) {

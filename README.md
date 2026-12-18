@@ -29,7 +29,8 @@ Checks that `D:` is a removable drive and that the local `claude.exe` is signed 
 - First start: set a password (at least 6 characters, typed twice) and log in once. Later starts ask only for the password.
 - Use a passphrase of 3-4 ordinary words. Anyone who has `config.enc` can guess passwords offline without any attempt limit, so a short password falls in hours or days.
 - Exit with `/exit`, not by closing the window: only then is `config\` encrypted again. After an interrupted session, the next `start.cmd` asks for the password and encrypts the leftover folder first; `start-guest.cmd` refuses to start until that has happened.
-- While `config\` is unpacked, `config.open` next to it holds a value signed with your password and tied to the current `config.enc`, so an old copy of it stops working after the next save. A `config\` without a valid signature (for example one planted by another computer) is never encrypted into your saved login: `start.cmd` refuses to start and tells you to inspect it.
+- While `config\` is unpacked, `config.open` next to it holds a value signed with your password and tied to the current `config.enc`. A `config\` without a valid signature (for example one planted by another computer) is never encrypted into your saved login: `start.cmd` refuses to start and tells you to inspect it. The signature does not stop someone who kept an old `config.enc` together with its `config.open` and puts both back. That is why recovering an interrupted session takes only the login token (`.credentials.json`) and the prompt history (`history.jsonl`) from `config\`; everything else, including settings, hooks, plugins and MCP servers, comes from the last `config.enc`. Changes to those made in the interrupted session are lost.
+- Before unpacking, `start.cmd` rewrites `config.enc` once to check that it can be saved on exit.
 - Forgotten password: it cannot be recovered. Delete `claude-pendrive\config.enc` and log in again.
 
 ### Untrusted computer: `start-guest.cmd`
@@ -52,7 +53,10 @@ Run this at home **before the next `start.cmd`**, after every use on an untruste
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File check-pendrive.ps1 -DriveLetter D
 Start-MpScan -ScanType CustomScan -ScanPath D:\
 ```
-The first command lists changed, missing and unexpected files on the drive, compared with the hashes saved on your computer. The second scans the drive with Microsoft Defender. If anything is `MODIFIED` or `UNEXPECTED`, do not run the drive: format it and deploy again. `LEFTOVER` marks a session file or folder (`config`, `config-guest`, `tmp`, `config.open`, `config.enc.new`, `session.lock`): after a session you cut off yourself it is expected; otherwise treat it as tampering.
+The first command lists changed, missing and unexpected files on the drive, compared with the hashes saved on your computer. The second scans the drive with Microsoft Defender. If anything is `MODIFIED`, `UNEXPECTED`, `LINK`, `PERMISSIONS` or `UNREADABLE`, do not run the drive: format it and deploy again. The tool never creates links or sets permissions, so the last three were done by another computer, and they can hide files from the check. `LEFTOVER` marks a session file or folder (`config`, `config-guest`, `tmp`, `config.open`, `config.enc.new`, `session.lock`): after a session you cut off yourself it is expected; otherwise treat it as tampering.
+
+### "Could not encrypt the saved login"
+The token from the session is still unencrypted in `claude-pendrive\config\`, and every next `start.cmd` refuses to start. Usually another computer changed the permissions of the drive (`check-pendrive.ps1` shows `PERMISSIONS`). Copy nothing from the drive: delete `config\` and `config.open` on it (or format it), deploy again, and log out of all sessions on claude.ai as described below, because the token lay unencrypted on a computer you did not control.
 
 ## If you lose the drive
 1. In a browser, on claude.ai **Settings > Account**, log out of all sessions (this includes Claude Code; the mobile app does not offer it). Users have reported Claude Code tokens working for days after such a logout, so do step 2 as well.
@@ -67,7 +71,7 @@ Protects against:
 - tampered scripts going unnoticed (reference hashes are kept on your computer, not on the drive, where malware could rewrite them together with the scripts).
 
 Does not protect against:
-- **Malware on the host during a trusted session.** During every trusted session the token is written in plain form to `config\` on the drive, and the password is typed on that computer's keyboard. Use guest mode on any computer you do not fully trust. The real protection for a leaked token is revoking sessions on claude.ai.
+- **Malware on the host during a trusted session.** During every trusted session the token is written in plain form to `config\` on the drive, and the password is typed on that computer's keyboard. Use guest mode on any computer you do not fully trust. The real protection for a leaked token is revoking sessions on claude.ai. Such malware can also add hooks, plugins or MCP servers to `config\`; after a clean `/exit` they are saved into `config.enc` and run on your own computer at every later trusted start, where `check-pendrive.ps1` cannot see them because `config.enc` is encrypted. If a trusted session ran on a computer you no longer trust, delete `config.enc` and log in again.
 - **Scripts tampered on an untrusted computer.** The launcher checks `claude.exe`, not itself. A changed `start.cmd` or launcher could capture your password on the next trusted start; only `check-pendrive.ps1` run at home catches that.
 - **A token stolen during a guest session.** `/logout` only deletes the local copy; the server keeps it valid until you revoke it on claude.ai. Malware running as the same user can also read the token from Claude Code's memory. The tool cannot detect a file being copied, and only Anthropic's server can invalidate a token.
 - **Weak passwords.** The minimum is 6 characters for convenience; the encryption is only as strong as the password.
@@ -105,6 +109,7 @@ Manual end-to-end check:
 5. Compare with step 1: no new or changed files. `claude-pendrive\tmp` on the drive is empty.
 6. Replace `claude.exe` on a test copy with a modified file: the launcher refuses to start it.
 7. On a test copy, create an empty `claude-pendrive\config.open` and a `claude-pendrive\config\` folder next to `config.enc`: after the password, `start.cmd` refuses to start, and `check-pendrive.ps1` reports both as `LEFTOVER`.
+8. On a test copy, deny listing a folder (`icacls <folder> /deny *S-1-1-0:(RD)`): `check-pendrive.ps1` reports `PERMISSIONS` or `UNREADABLE`. Remove the entry afterwards with `icacls <folder> /remove:d *S-1-1-0`.
 
 ## License
 MIT, see [LICENSE](LICENSE).

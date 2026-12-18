@@ -17,6 +17,11 @@ Describe 'Compare-FileHashes' {
         $result = Compare-FileHashes -Expected @{ 'start.cmd' = 'AAA' } -Actual @{ 'start.cmd' = $null }
         $result.Status | Should Be 'MISSING'
     }
+
+    It 'reports MODIFIED for an unreadable file even if the reference says UNREADABLE too' {
+        $result = Compare-FileHashes -Expected @{ 'start.cmd' = $UnreadableHashValue } -Actual @{ 'start.cmd' = $UnreadableHashValue }
+        $result.Status | Should Be 'MODIFIED'
+    }
 }
 
 Describe 'Find-UnexpectedFiles' {
@@ -36,6 +41,68 @@ Describe 'Find-UnexpectedFiles' {
 
     It 'skips managed files, config.enc and session paths' {
         $result.Count | Should Be 1
+    }
+}
+
+Describe 'Find-UnexpectedFiles with links and permissions' {
+    $everyone = New-Object System.Security.Principal.SecurityIdentifier ([System.Security.Principal.WellKnownSidType]::WorldSid, $null)
+
+    It 'reports a junction as LINK without listing its target' {
+        $driveRoot = Join-Path $TestDrive 'link-drive'
+        $target = Join-Path $TestDrive 'link-target'
+        New-Item -ItemType Directory -Path $driveRoot, $target -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $target 'host.txt') -Value 'host'
+        New-Item -ItemType Junction -Path (Join-Path $driveRoot 'linked') -Value $target | Out-Null
+        try {
+            $result = @(Find-UnexpectedFiles -DriveRoot $driveRoot -ManagedRelativePaths @('start.cmd'))
+
+            ($result | ForEach-Object { "$($_.RelativePath)=$($_.Status)" }) -join ';' | Should Be 'linked=LINK'
+        }
+        finally {
+            [System.IO.Directory]::Delete((Join-Path $driveRoot 'linked'))
+        }
+    }
+
+    It 'reports a folder that denies listing instead of skipping it' {
+        $driveRoot = Join-Path $TestDrive 'deny-drive'
+        $hidden = Join-Path $driveRoot 'hidden'
+        New-Item -ItemType Directory -Path $hidden -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $hidden 'planted.dll') -Value 'planted'
+        $denyRule = New-Object System.Security.AccessControl.FileSystemAccessRule ($everyone, 'ListDirectory', 'Deny')
+        $acl = Get-Acl -LiteralPath $hidden
+        $acl.AddAccessRule($denyRule)
+        Set-Acl -LiteralPath $hidden -AclObject $acl
+        try {
+            $statuses = @(Find-UnexpectedFiles -DriveRoot $driveRoot -ManagedRelativePaths @('start.cmd') | ForEach-Object { $_.Status })
+
+            ($statuses -contains 'PERMISSIONS') -and ($statuses -contains 'UNREADABLE') | Should Be $true
+        }
+        finally {
+            $acl = Get-Acl -LiteralPath $hidden
+            $acl.RemoveAccessRule($denyRule) | Out-Null
+            Set-Acl -LiteralPath $hidden -AclObject $acl
+        }
+    }
+
+    It 'reports a deny entry on config.enc, whose content is otherwise skipped' {
+        $driveRoot = Join-Path $TestDrive 'deny-vault-drive'
+        $vaultPath = Join-Path $driveRoot 'claude-pendrive\config.enc'
+        New-Item -ItemType Directory -Path (Split-Path $vaultPath) -Force | Out-Null
+        Set-Content -LiteralPath $vaultPath -Value 'vault'
+        $denyRule = New-Object System.Security.AccessControl.FileSystemAccessRule ($everyone, 'Delete', 'Deny')
+        $acl = Get-Acl -LiteralPath $vaultPath
+        $acl.AddAccessRule($denyRule)
+        Set-Acl -LiteralPath $vaultPath -AclObject $acl
+        try {
+            $result = @(Find-UnexpectedFiles -DriveRoot $driveRoot -ManagedRelativePaths @('start.cmd'))
+
+            ($result | ForEach-Object { "$($_.RelativePath)=$($_.Status)" }) -join ';' | Should Be 'claude-pendrive\config.enc=PERMISSIONS'
+        }
+        finally {
+            $acl = Get-Acl -LiteralPath $vaultPath
+            $acl.RemoveAccessRule($denyRule) | Out-Null
+            Set-Acl -LiteralPath $vaultPath -AclObject $acl
+        }
     }
 }
 

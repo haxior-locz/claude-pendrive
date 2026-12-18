@@ -35,7 +35,7 @@ $findings += @(Find-SessionLeftovers -DriveRoot $driveRoot)
 $findings += @(Find-UnexpectedFiles -DriveRoot $driveRoot -ManagedRelativePaths $managedPaths)
 
 if ($findings.Count -eq 0) {
-    Write-Host 'Pendrive OK: all tool files match, no session leftovers, no unexpected files.' -ForegroundColor Green
+    Write-Host 'Pendrive OK: all tool files match, no session leftovers, no unexpected files, links or changed permissions.' -ForegroundColor Green
     exit 0
 }
 
@@ -43,5 +43,9 @@ Write-Host 'Pendrive needs attention:' -ForegroundColor Red
 $findings | Format-Table -AutoSize | Out-String | Write-Host
 if (@($findings | Where-Object { $_.Status -eq 'LEFTOVER' }).Count -gt 0) {
     Write-Host 'LEFTOVER: a session was cut off or the file was planted. Look at it and delete it before the next start.cmd.' -ForegroundColor Yellow
+}
+if (@($findings | Where-Object { @('LINK', 'PERMISSIONS', 'UNREADABLE') -contains $_.Status }).Count -gt 0) {
+    Write-Host 'LINK, PERMISSIONS, UNREADABLE: the tool never creates links or sets permissions, so another computer did this on purpose.' -ForegroundColor Yellow
+    Write-Host 'Such changes can hide files from this check. Copy nothing from the pendrive, format it and run deploy.ps1 again (you will log in again).' -ForegroundColor Yellow
 }
 exit 1

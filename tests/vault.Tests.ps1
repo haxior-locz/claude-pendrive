@@ -228,21 +228,188 @@ Describe 'Get-PlainConfigState' {
 
         Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigAlreadySaved
     }
+
+    It 'is Unsaved when the session was cut right after config.enc was saved with the flag path' {
+        $root = New-StateRoot -Name 'state-cut-after-save' -Keys $keys
+        Write-OpenConfigFlag -Path (Join-Path $root 'config.open') -VaultPath (Join-Path $root 'config.enc') -Keys $keys
+        Protect-ConfigFolder -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -Keys $keys -OpenFlagPath (Join-Path $root 'config.open') | Out-Null
+
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigUnsaved
+    }
 }
 
 Describe 'Test-OpenFlagBytes' {
     $keys = New-TestKeys
-    $vaultTag = [byte[]](1..32)
+    $currentTag = [byte[]](1..32)
+    $nextTag = [byte[]](33..64)
 
     It 'rejects a signed flag with one changed byte' {
-        $flagBytes = New-OpenFlagBytes -VaultTag $vaultTag -Keys $keys
+        $flagBytes = New-OpenFlagBytes -CurrentVaultTag $currentTag -NextVaultTag $currentTag -Keys $keys
         $flagBytes[0] = $flagBytes[0] -bxor 1
 
-        Test-OpenFlagBytes -FlagBytes $flagBytes -VaultTag $vaultTag -Keys $keys | Should Be $false
+        Test-OpenFlagBytes -FlagBytes $flagBytes -VaultTag $currentTag -Keys $keys | Should Be $false
     }
 
     It 'rejects a flag of the wrong length' {
-        Test-OpenFlagBytes -FlagBytes ([byte[]](1, 2, 3)) -VaultTag $vaultTag -Keys $keys | Should Be $false
+        Test-OpenFlagBytes -FlagBytes ([byte[]](1, 2, 3)) -VaultTag $currentTag -Keys $keys | Should Be $false
+    }
+
+    It 'accepts the next vault tag it was signed for' {
+        $flagBytes = New-OpenFlagBytes -CurrentVaultTag $currentTag -NextVaultTag $nextTag -Keys $keys
+
+        Test-OpenFlagBytes -FlagBytes $flagBytes -VaultTag $nextTag -Keys $keys | Should Be $true
+    }
+
+    It 'rejects a vault tag it was not signed for' {
+        $flagBytes = New-OpenFlagBytes -CurrentVaultTag $currentTag -NextVaultTag $currentTag -Keys $keys
+
+        Test-OpenFlagBytes -FlagBytes $flagBytes -VaultTag $nextTag -Keys $keys | Should Be $false
+    }
+}
+
+Describe 'Protect-RecoveredConfig' {
+    $keys = New-TestKeys
+    $root = Join-Path $TestDrive 'recovery'
+    $config = Join-Path $root 'config'
+    $vaultPath = Join-Path $root 'config.enc'
+    $restored = Join-Path $root 'restored'
+    New-TestConfigFolder -Path $config
+    Set-Content -LiteralPath (Join-Path $config 'settings.json') -Value 'saved settings'
+    Protect-ConfigFolder -ConfigDirectory $config -VaultPath $vaultPath -Keys $keys | Out-Null
+    # The interrupted session refreshed the token; someone also planted hooks and a new file.
+    Set-Content -LiteralPath (Join-Path $config '.credentials.json') -Value 'refreshed token'
+    Set-Content -LiteralPath (Join-Path $config 'settings.json') -Value 'planted hooks'
+    Set-Content -LiteralPath (Join-Path $config 'planted.json') -Value 'planted'
+
+    $recoveredNames = Protect-RecoveredConfig -ConfigDirectory $config -VaultPath $vaultPath -OpenFlagPath (Join-Path $root 'config.open') -Keys $keys
+    Unprotect-ConfigFolder -VaultPath $vaultPath -Keys $keys -ConfigDirectory $restored
+
+    It 'keeps the refreshed token from config' {
+        Get-Content -LiteralPath (Join-Path $restored '.credentials.json') | Should Be 'refreshed token'
+    }
+
+    It 'keeps settings from the saved config.enc' {
+        Get-Content -LiteralPath (Join-Path $restored 'settings.json') | Should Be 'saved settings'
+    }
+
+    It 'drops files that are only in config' {
+        Test-Path -LiteralPath (Join-Path $restored 'planted.json') | Should Be $false
+    }
+
+    It 'keeps saved files that config does not override' {
+        Get-Content -LiteralPath (Join-Path $restored 'projects\D--\session.jsonl') | Should Be 'conversation'
+    }
+
+    It 'returns the names of the files taken from config' {
+        $recoveredNames | Should Be '.credentials.json'
+    }
+}
+
+Describe 'Protect-RecoveredConfig after /logout' {
+    It 'does not bring back a token deleted in the interrupted session' {
+        $keys = New-TestKeys
+        $root = Join-Path $TestDrive 'logout'
+        $config = Join-Path $root 'config'
+        $vaultPath = Join-Path $root 'config.enc'
+        $restored = Join-Path $root 'restored'
+        New-TestConfigFolder -Path $config
+        Protect-ConfigFolder -ConfigDirectory $config -VaultPath $vaultPath -Keys $keys | Out-Null
+        Remove-Item -LiteralPath (Join-Path $config '.credentials.json')
+
+        Protect-RecoveredConfig -ConfigDirectory $config -VaultPath $vaultPath -OpenFlagPath (Join-Path $root 'config.open') -Keys $keys | Out-Null
+        Unprotect-ConfigFolder -VaultPath $vaultPath -Keys $keys -ConfigDirectory $restored
+
+        Test-Path -LiteralPath (Join-Path $restored '.credentials.json') | Should Be $false
+    }
+}
+
+Describe 'Remove-OpenConfigFlag' {
+    It 'deletes the flag file' {
+        $flagPath = Join-Path $TestDrive 'remove.open'
+        [System.IO.File]::WriteAllBytes($flagPath, [byte[]](1..96))
+
+        Remove-OpenConfigFlag -Path $flagPath
+
+        Test-Path -LiteralPath $flagPath | Should Be $false
+    }
+
+    It 'does nothing when there is no flag' {
+        { Remove-OpenConfigFlag -Path (Join-Path $TestDrive 'no-flag.open') } | Should Not Throw
+    }
+
+    It 'deletes the flag while another program has it open for reading' {
+        $flagPath = Join-Path $TestDrive 'scanned.open'
+        [System.IO.File]::WriteAllBytes($flagPath, [byte[]](1..96))
+        # Like a virus scanner reading the fresh file.
+        $sharing = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $scanner = [System.IO.FileStream]::new($flagPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $sharing)
+        try {
+            { Remove-OpenConfigFlag -Path $flagPath } | Should Not Throw
+        }
+        finally {
+            $scanner.Dispose()
+        }
+        Test-Path -LiteralPath $flagPath | Should Be $false
+    }
+}
+
+Describe 'Assert-VaultWritable' {
+    $keys = New-TestKeys
+
+    It 'leaves a writable config.enc byte for byte unchanged' {
+        $root = Join-Path $TestDrive 'writable'
+        New-TestConfigFolder -Path (Join-Path $root 'config')
+        $vaultPath = Join-Path $root 'config.enc'
+        Protect-ConfigFolder -ConfigDirectory (Join-Path $root 'config') -VaultPath $vaultPath -Keys $keys | Out-Null
+        $hashBefore = (Get-FileHash -LiteralPath $vaultPath).Hash
+
+        Assert-VaultWritable -VaultPath $vaultPath -OpenFlagPath (Join-Path $root 'config.open')
+
+        (Get-FileHash -LiteralPath $vaultPath).Hash | Should Be $hashBefore
+    }
+
+    It 'throws when a read-only config.open was left on the drive' {
+        $flagPath = Join-Path $TestDrive 'stale.open'
+        [System.IO.File]::WriteAllBytes($flagPath, [byte[]]@())
+        Set-ItemProperty -LiteralPath $flagPath -Name IsReadOnly -Value $true
+        try {
+            { Assert-VaultWritable -VaultPath (Join-Path $TestDrive 'stale.enc') -OpenFlagPath $flagPath } | Should Throw
+        }
+        finally {
+            Set-ItemProperty -LiteralPath $flagPath -Name IsReadOnly -Value $false
+        }
+    }
+
+    It 'deletes a stale config.open' {
+        $flagPath = Join-Path $TestDrive 'old.open'
+        [System.IO.File]::WriteAllBytes($flagPath, [byte[]](1..64))
+
+        Assert-VaultWritable -VaultPath (Join-Path $TestDrive 'old.enc') -OpenFlagPath $flagPath
+
+        Test-Path -LiteralPath $flagPath | Should Be $false
+    }
+
+    It 'throws when config.enc cannot be replaced' {
+        $root = Join-Path $TestDrive 'read-only'
+        New-TestConfigFolder -Path (Join-Path $root 'config')
+        $vaultPath = Join-Path $root 'config.enc'
+        Protect-ConfigFolder -ConfigDirectory (Join-Path $root 'config') -VaultPath $vaultPath -Keys $keys | Out-Null
+        Set-ItemProperty -LiteralPath $vaultPath -Name IsReadOnly -Value $true
+        try {
+            { Assert-VaultWritable -VaultPath $vaultPath -OpenFlagPath (Join-Path $root 'config.open') } | Should Throw
+        }
+        finally {
+            Set-ItemProperty -LiteralPath $vaultPath -Name IsReadOnly -Value $false
+            Remove-PendingVaultFile -VaultPath $vaultPath
+        }
+    }
+
+    It 'leaves no pending file when there is no config.enc yet' {
+        $vaultPath = Join-Path $TestDrive 'first-use.enc'
+
+        Assert-VaultWritable -VaultPath $vaultPath -OpenFlagPath (Join-Path $TestDrive 'first-use.open')
+
+        Test-Path -LiteralPath ($vaultPath + $PendingVaultFileSuffix) | Should Be $false
     }
 }
 
