@@ -39,8 +39,21 @@ function Assert-TrustedSourceExecutable {
     }
 }
 
+# Copies the managed files one by one, so nothing else lying in the source folder reaches the pendrive.
 function Copy-ToolFiles {
-    Copy-Item -Path (Join-Path $sourceDirectory '*') -Destination $driveRoot -Recurse -Force
+    param([Parameter(Mandatory = $true)][string[]]$RelativePaths)
+
+    foreach ($relativePath in $RelativePaths) {
+        if ($relativePath -eq $ClaudeExecutableRelativePath) {
+            continue
+        }
+        $targetPath = Join-Path $driveRoot $relativePath
+        $targetDirectory = Split-Path $targetPath -Parent
+        if (-not (Test-Path -LiteralPath $targetDirectory)) {
+            New-Item -ItemType Directory -Path $targetDirectory | Out-Null
+        }
+        Copy-Item -LiteralPath (Join-Path $sourceDirectory $relativePath) -Destination $targetPath -Force
+    }
     Copy-Item -LiteralPath $ClaudeExecutableSource -Destination (Join-Path $driveRoot $ClaudeExecutableRelativePath) -Force
 }
 
@@ -63,7 +76,8 @@ function Save-ExpectedHashes {
 
 Assert-RemovableDrive -Letter $DriveLetter
 Assert-TrustedSourceExecutable -Path $ClaudeExecutableSource
+$managedPaths = Get-ManagedRelativePaths -SourceDirectory $sourceDirectory
 Write-Host "Copying tool files and claude.exe to $driveRoot ..."
-Copy-ToolFiles
-Save-ExpectedHashes -RelativePaths (Get-ManagedRelativePaths -SourceDirectory $sourceDirectory)
+Copy-ToolFiles -RelativePaths $managedPaths
+Save-ExpectedHashes -RelativePaths $managedPaths
 Write-Host "Done. Reference hashes saved to $expectedHashesFile"

@@ -11,6 +11,90 @@ function Test-IsReparsePoint {
     return (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
+# A junction or symlink in place of a session file or folder points at the host's files:
+# packing it would copy them onto the pendrive, deleting or writing it could change them.
+# Reads the attributes of the link itself: Test-Path follows a link and reports a dangling one as missing.
+function Test-IsExistingLink {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        return (Test-IsReparsePoint -Path $Path)
+    }
+    catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        return $false
+    }
+}
+
+# The MAC at the end of config.enc changes with every save (new IV), so a flag signed together
+# with it is valid only next to the config.enc it was written for: an old flag recovered from the
+# drive cannot be replayed later. Empty when there is no config.enc yet.
+function Get-VaultTag {
+    param([Parameter(Mandatory = $true)][string]$VaultPath)
+
+    if (-not (Test-Path -LiteralPath $VaultPath -PathType Leaf)) {
+        return , ([byte[]]@())
+    }
+    $vaultBytes = [System.IO.File]::ReadAllBytes($VaultPath)
+    if ($vaultBytes.Length -lt $HmacSizeBytes) {
+        return , ([byte[]]@())
+    }
+    $tag = New-Object byte[] $HmacSizeBytes
+    [Array]::Copy($vaultBytes, $vaultBytes.Length - $HmacSizeBytes, $tag, 0, $HmacSizeBytes)
+    return , $tag
+}
+
+# Random nonce + MAC over label, nonce and the vault tag, made with the vault MAC key.
+# Only someone who knows the password can make one.
+function New-OpenFlagBytes {
+    param(
+        [byte[]]$VaultTag,
+        [Parameter(Mandatory = $true)][hashtable]$Keys
+    )
+
+    $nonce = New-RandomBytes -Count $OpenFlagNonceSizeBytes
+    $mac = Get-OpenFlagMac -Nonce $nonce -VaultTag $VaultTag -Keys $Keys
+    return , ([byte[]]($nonce + $mac))
+}
+
+function Get-OpenFlagMac {
+    param(
+        [byte[]]$Nonce,
+        [byte[]]$VaultTag,
+        [Parameter(Mandatory = $true)][hashtable]$Keys
+    )
+
+    # The label keeps this MAC from ever matching one computed over config.enc bytes.
+    $signedBytes = [byte[]]([System.Text.Encoding]::ASCII.GetBytes($OpenFlagLabel) + $Nonce + $VaultTag)
+    return , (Get-VaultMac -Bytes $signedBytes -Count $signedBytes.Length -MacKey $Keys.MacKey)
+}
+
+function Test-OpenFlagBytes {
+    param(
+        [byte[]]$FlagBytes,
+        [byte[]]$VaultTag,
+        [Parameter(Mandatory = $true)][hashtable]$Keys
+    )
+
+    if (($null -eq $FlagBytes) -or ($FlagBytes.Length -ne ($OpenFlagNonceSizeBytes + $HmacSizeBytes))) {
+        return $false
+    }
+    $nonce = New-Object byte[] $OpenFlagNonceSizeBytes
+    [Array]::Copy($FlagBytes, 0, $nonce, 0, $OpenFlagNonceSizeBytes)
+    $expectedMac = Get-OpenFlagMac -Nonce $nonce -VaultTag $VaultTag -Keys $Keys
+    return (Test-MacMatches -ExpectedMac $expectedMac -Bytes $FlagBytes -Offset $OpenFlagNonceSizeBytes)
+}
+
+function Write-OpenConfigFlag {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$VaultPath,
+        [Parameter(Mandatory = $true)][hashtable]$Keys
+    )
+
+    $flagBytes = New-OpenFlagBytes -VaultTag (Get-VaultTag -VaultPath $VaultPath) -Keys $Keys
+    [System.IO.File]::WriteAllBytes($Path, $flagBytes)
+}
+
 # Own recursion instead of Get-ChildItem -Recurse: in Windows PowerShell 5.1 that walks into
 # junctions and symlinks, which could pull the host's files into the archive.
 function Get-VaultSourceFiles {
@@ -37,6 +121,10 @@ function Get-ConfigFilesToSave {
     param([Parameter(Mandatory = $true)][string]$ConfigDirectory)
 
     $rootPath = $ConfigDirectory.TrimEnd('\')
+    # Links below the root are skipped by Get-VaultSourceFiles; the root itself is checked here.
+    if (Test-IsReparsePoint -Path $rootPath) {
+        throw "Refusing to pack $rootPath`: it is a link to another folder."
+    }
     $excludedDirectories = @($VaultExcludedFolders | ForEach-Object { Join-Path $rootPath $_ })
     return @(Get-VaultSourceFiles -Directory $rootPath -ExcludedDirectories $excludedDirectories)
 }
@@ -134,7 +222,7 @@ function Remove-PendingVaultFile {
     param([Parameter(Mandatory = $true)][string]$VaultPath)
 
     $pendingPath = $VaultPath + $PendingVaultFileSuffix
-    if (Test-Path -LiteralPath $pendingPath) {
+    if (Test-Path -LiteralPath $pendingPath -PathType Leaf) {
         Remove-Item -LiteralPath $pendingPath -Force
     }
 }
@@ -166,18 +254,29 @@ function Unprotect-ConfigFolder {
     Expand-ZipBytes -ZipBytes $zipBytes -DestinationDirectory $ConfigDirectory
 }
 
+# Without -Keys and -VaultPath a flag cannot be verified and the folder counts as Untrusted: only the trusted
+# start, which knows the password, may decide that config\ is an interrupted session.
 function Get-PlainConfigState {
     param(
         [Parameter(Mandatory = $true)][string]$ConfigDirectory,
-        [Parameter(Mandatory = $true)][string]$VaultPath,
-        [Parameter(Mandatory = $true)][string]$OpenFlagPath
+        [Parameter(Mandatory = $true)][string]$OpenFlagPath,
+        [string]$VaultPath,
+        [hashtable]$Keys
     )
 
     if (-not (Test-Path -LiteralPath $ConfigDirectory)) {
         return $PlainConfigMissing
     }
-    if ((Test-Path -LiteralPath $OpenFlagPath) -or (-not (Test-Path -LiteralPath $VaultPath))) {
-        return $PlainConfigUnsaved
+    if (-not (Test-Path -LiteralPath $OpenFlagPath)) {
+        return $PlainConfigAlreadySaved
     }
-    return $PlainConfigAlreadySaved
+    $isFlagUsable = (Test-Path -LiteralPath $OpenFlagPath -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $OpenFlagPath))
+    if ($isFlagUsable -and ($null -ne $Keys) -and $VaultPath) {
+        $flagBytes = [System.IO.File]::ReadAllBytes($OpenFlagPath)
+        $vaultTag = Get-VaultTag -VaultPath $VaultPath
+        if (Test-OpenFlagBytes -FlagBytes $flagBytes -VaultTag $vaultTag -Keys $Keys) {
+            return $PlainConfigUnsaved
+        }
+    }
+    return $PlainConfigUntrusted
 }

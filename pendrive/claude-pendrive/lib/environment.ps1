@@ -21,6 +21,22 @@ function Get-SessionPaths {
         RulesFile        = [System.IO.Path]::Combine($PortableRoot, $RulesFileName)
         VaultFile        = [System.IO.Path]::Combine($PortableRoot, $EncryptedConfigFileName)
         OpenConfigFlag   = [System.IO.Path]::Combine($PortableRoot, $OpenConfigFlagFileName)
+        SessionLockFile  = [System.IO.Path]::Combine($PortableRoot, $SessionLockFileName)
+    }
+}
+
+# Returns the open lock file, or $null when another launcher from this pendrive holds it.
+# The caller keeps the returned stream until the end: Windows releases it when the process ends,
+# also after a crash, and DeleteOnClose removes the file then.
+function Lock-PortableSession {
+    param([Parameter(Mandatory = $true)][string]$LockPath)
+
+    try {
+        return [System.IO.FileStream]::new($LockPath, [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose)
+    }
+    catch [System.IO.IOException] {
+        return $null
     }
 }
 
@@ -46,10 +62,19 @@ function Initialize-SessionDirectories {
     Copy-Item -LiteralPath $SessionPaths.RulesFile -Destination $SessionPaths.ConfigDirectory -Force
 }
 
+function Clear-HostEnvironmentOverrides {
+    foreach ($pattern in $ClearedEnvironmentVariablePatterns) {
+        Get-ChildItem -Path 'Env:' | Where-Object { ($_.Name -like $pattern) -and ($KeptEnvironmentVariableNames -notcontains $_.Name) } | ForEach-Object {
+            Remove-Item -LiteralPath "Env:\$($_.Name)"
+        }
+    }
+}
+
 function Set-PortableEnvironment {
     param([Parameter(Mandatory = $true)][hashtable]$SessionPaths)
 
     # Process-level variables only: nothing is written to the host's user or machine environment.
+    Clear-HostEnvironmentOverrides
     $env:CLAUDE_CONFIG_DIR = $SessionPaths.ConfigDirectory
     $env:TEMP = $SessionPaths.TempDirectory
     $env:TMP = $SessionPaths.TempDirectory

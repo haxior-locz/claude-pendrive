@@ -56,3 +56,49 @@ Describe 'Initialize-SessionDirectories' {
         Test-Path -LiteralPath (Join-Path $paths.ConfigDirectory 'CLAUDE.md') | Should Be $true
     }
 }
+
+Describe 'Lock-PortableSession' {
+    It 'refuses a second lock while the first is held' {
+        $lockPath = Join-Path $TestDrive 'held.lock'
+        $firstLock = Lock-PortableSession -LockPath $lockPath
+        try {
+            Lock-PortableSession -LockPath $lockPath | Should Be $null
+        }
+        finally {
+            $firstLock.Dispose()
+        }
+    }
+
+    It 'deletes the lock file when released' {
+        $lockPath = Join-Path $TestDrive 'released.lock'
+        (Lock-PortableSession -LockPath $lockPath).Dispose()
+
+        Test-Path -LiteralPath $lockPath | Should Be $false
+    }
+}
+
+Describe 'Set-PortableEnvironment' {
+    It 'clears host variables that could redirect Claude Code and keeps the Git Bash path' {
+        $root = Join-Path $TestDrive 'env-root'
+        $paths = Get-SessionPaths -PortableRoot $root -Mode Guest
+        $env:ANTHROPIC_BASE_URL = 'http://attacker.invalid'
+        $env:NODE_OPTIONS = '--require evil.js'
+        $env:NODE_TLS_REJECT_UNAUTHORIZED = '0'
+        $env:CLAUDE_CODE_GIT_BASH_PATH = 'D:\tools\git\bin\bash.exe'
+        $savedEnvironment = Get-ChildItem -Path 'Env:' | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Value = $_.Value } }
+        try {
+            Set-PortableEnvironment -SessionPaths $paths
+
+            "$env:ANTHROPIC_BASE_URL|$env:NODE_OPTIONS|$env:NODE_TLS_REJECT_UNAUTHORIZED|$env:CLAUDE_CODE_GIT_BASH_PATH" |
+                Should Be '|||D:\tools\git\bin\bash.exe'
+        }
+        finally {
+            # The test runs in the Pester process: put the environment back for the other tests.
+            Get-ChildItem -Path 'Env:' | ForEach-Object { Remove-Item -LiteralPath "Env:\$($_.Name)" }
+            foreach ($variable in $savedEnvironment) {
+                Set-Item -LiteralPath "Env:\$($variable.Name)" -Value $variable.Value
+            }
+            Remove-Item -LiteralPath 'Env:\ANTHROPIC_BASE_URL', 'Env:\NODE_OPTIONS', 'Env:\NODE_TLS_REJECT_UNAUTHORIZED', 'Env:\CLAUDE_CODE_GIT_BASH_PATH' -ErrorAction SilentlyContinue
+        }
+    }
+}

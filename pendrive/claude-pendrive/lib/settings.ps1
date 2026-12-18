@@ -21,7 +21,25 @@ $EncryptedConfigFileName = 'config.enc'
 # Written first and then swapped in, so a pendrive pulled out mid-write keeps the previous file.
 $PendingVaultFileSuffix = '.new'
 # Exists while config\ holds changes that are not encrypted yet; deleted right after a successful encryption.
+# Holds a random value signed with the key from the password, so a config\ planted by another computer
+# is never taken for an interrupted session and encrypted over the real saved login.
 $OpenConfigFlagFileName = 'config.open'
+$OpenFlagLabel = 'claude-pendrive config.open v1'
+$OpenFlagNonceSizeBytes = 32
+# Held open with no sharing for the whole launcher run: a second launcher started while the first
+# is still encrypting on exit would otherwise delete its half-written config.enc.new.
+$SessionLockFileName = 'session.lock'
+
+# Host variables that could redirect Claude Code's traffic or token, load extra code into it,
+# or weaken certificate checks. Cleared for the session; proxy settings are kept so company networks
+# work, which is safe only while certificates are still checked.
+$ClearedEnvironmentVariablePatterns = @(
+    'ANTHROPIC_*', 'CLAUDE_*', 'NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS', 'NODE_TLS_REJECT_UNAUTHORIZED',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR'
+)
+# Kept although they match a pattern above: Claude Code on Windows needs this one to find Git Bash
+# installed outside the default location.
+$KeptEnvironmentVariableNames = @('CLAUDE_CODE_GIT_BASH_PATH')
 
 $VaultMagic = 'CPENC'
 $VaultFormatVersion = 1
@@ -48,7 +66,9 @@ $MinPasswordLength = 6
 
 # What a plain config\ folder found at start means.
 $PlainConfigMissing = 'Missing'
-# Interrupted session or first start after stage 1: config\ is newer than config.enc.
+# Interrupted session: the signed flag proves config\ was unpacked by this tool with this password.
 $PlainConfigUnsaved = 'Unsaved'
-# config.enc was written, only deleting config\ failed: config.enc is the complete copy.
+# No flag: config.enc was written and only deleting config\ failed, so config.enc is the complete copy.
 $PlainConfigAlreadySaved = 'AlreadySaved'
+# A flag that the password does not sign: config\ did not come from this tool and must not be used.
+$PlainConfigUntrusted = 'Untrusted'

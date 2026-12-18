@@ -59,6 +59,23 @@ Describe 'Remove-PortableDirectory' {
         { Remove-PortableDirectory -Path $outside -PortableRoot $root } | Should Throw
     }
 
+    It 'does not expand a %VARIABLE% in the folder name to another folder' {
+        $root = Join-Path $TestDrive 'percent-root'
+        $literalFolder = Join-Path $root '%CLAUDE_PENDRIVE_TEST_TARGET%'
+        $otherFolder = Join-Path $TestDrive 'percent-other'
+        New-TestFolderWithFile -Path $literalFolder | Out-Null
+        New-TestFolderWithFile -Path $otherFolder | Out-Null
+        $env:CLAUDE_PENDRIVE_TEST_TARGET = $otherFolder
+        try {
+            Remove-PortableDirectory -Path $literalFolder -PortableRoot $root | Out-Null
+        }
+        finally {
+            Remove-Item -LiteralPath 'Env:\CLAUDE_PENDRIVE_TEST_TARGET'
+        }
+
+        "$(Test-Path -LiteralPath $literalFolder)|$(Test-Path -LiteralPath $otherFolder)" | Should Be 'False|True'
+    }
+
     It 'reports success when the folder does not exist' {
         $root = Join-Path $TestDrive 'empty-root'
 

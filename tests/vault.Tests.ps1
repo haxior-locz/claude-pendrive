@@ -152,38 +152,127 @@ Describe 'Remove-PendingVaultFile' {
 }
 
 Describe 'Get-PlainConfigState' {
+    # Each root gets a config\ folder and a config.enc made from a real encryption,
+    # so the flag can be bound to that config.enc's MAC.
+    function New-StateRoot {
+        param([string]$Name, [hashtable]$Keys)
+        $root = Join-Path $TestDrive $Name
+        New-TestConfigFolder -Path (Join-Path $root 'config')
+        Protect-ConfigFolder -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -Keys $Keys | Out-Null
+        return $root
+    }
+
+    function Get-TestState {
+        param([string]$Root, [hashtable]$Keys)
+        return (Get-PlainConfigState -ConfigDirectory (Join-Path $Root 'config') -OpenFlagPath (Join-Path $Root 'config.open') -VaultPath (Join-Path $Root 'config.enc') -Keys $Keys)
+    }
+
+    $keys = New-TestKeys
+
     It 'is Missing when there is no plain config folder' {
         $root = Join-Path $TestDrive 'state-missing'
         New-Item -ItemType Directory -Path $root | Out-Null
 
-        Get-PlainConfigState -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -OpenFlagPath (Join-Path $root 'config.open') |
-            Should Be $PlainConfigMissing
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigMissing
     }
 
-    It 'is Unsaved when the session flag is still there' {
-        $root = Join-Path $TestDrive 'state-flag'
-        New-Item -ItemType Directory -Path (Join-Path $root 'config') -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $root 'config.enc') -Value 'vault'
+    It 'is Unsaved when the flag is signed with the same password for the same config.enc' {
+        $root = New-StateRoot -Name 'state-signed' -Keys $keys
+        Write-OpenConfigFlag -Path (Join-Path $root 'config.open') -VaultPath (Join-Path $root 'config.enc') -Keys $keys
+
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigUnsaved
+    }
+
+    It 'is Untrusted when an old valid flag is replayed after config.enc was saved again' {
+        $root = New-StateRoot -Name 'state-replay' -Keys $keys
+        Write-OpenConfigFlag -Path (Join-Path $root 'config.open') -VaultPath (Join-Path $root 'config.enc') -Keys $keys
+        # A later session saves config.enc again with the same password.
+        Protect-ConfigFolder -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -Keys $keys | Out-Null
+
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigUntrusted
+    }
+
+    It 'is Untrusted when the flag is an empty file planted by another computer' {
+        $root = New-StateRoot -Name 'state-planted' -Keys $keys
         Set-Content -LiteralPath (Join-Path $root 'config.open') -Value ''
 
-        Get-PlainConfigState -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -OpenFlagPath (Join-Path $root 'config.open') |
-            Should Be $PlainConfigUnsaved
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigUntrusted
     }
 
-    It 'is Unsaved when no encrypted file exists yet (first start after stage 1)' {
-        $root = Join-Path $TestDrive 'state-stage1'
-        New-Item -ItemType Directory -Path (Join-Path $root 'config') -Force | Out-Null
+    It 'is Untrusted when the flag was signed with another password' {
+        $root = New-StateRoot -Name 'state-other-password' -Keys $keys
+        $otherPassword = ConvertTo-SecureString -String 'another password' -AsPlainText -Force
+        $otherKeys = New-VaultKeysForNewPassword -Password $otherPassword -Iterations $TestIterations
+        Write-OpenConfigFlag -Path (Join-Path $root 'config.open') -VaultPath (Join-Path $root 'config.enc') -Keys $otherKeys
 
-        Get-PlainConfigState -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -OpenFlagPath (Join-Path $root 'config.open') |
-            Should Be $PlainConfigUnsaved
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigUntrusted
     }
 
-    It 'is AlreadySaved when only deleting the plain folder failed' {
-        $root = Join-Path $TestDrive 'state-saved'
-        New-Item -ItemType Directory -Path (Join-Path $root 'config') -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $root 'config.enc') -Value 'vault'
+    It 'is Untrusted when a flag exists but no keys are given' {
+        $root = New-StateRoot -Name 'state-no-keys' -Keys $keys
+        Write-OpenConfigFlag -Path (Join-Path $root 'config.open') -VaultPath (Join-Path $root 'config.enc') -Keys $keys
 
-        Get-PlainConfigState -ConfigDirectory (Join-Path $root 'config') -VaultPath (Join-Path $root 'config.enc') -OpenFlagPath (Join-Path $root 'config.open') |
-            Should Be $PlainConfigAlreadySaved
+        Get-PlainConfigState -ConfigDirectory (Join-Path $root 'config') -OpenFlagPath (Join-Path $root 'config.open') |
+            Should Be $PlainConfigUntrusted
+    }
+
+    It 'is Untrusted when the flag is a folder' {
+        $root = New-StateRoot -Name 'state-flag-folder' -Keys $keys
+        New-Item -ItemType Directory -Path (Join-Path $root 'config.open') | Out-Null
+
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigUntrusted
+    }
+
+    It 'is AlreadySaved when there is no flag' {
+        $root = New-StateRoot -Name 'state-saved' -Keys $keys
+
+        Get-TestState -Root $root -Keys $keys | Should Be $PlainConfigAlreadySaved
+    }
+}
+
+Describe 'Test-OpenFlagBytes' {
+    $keys = New-TestKeys
+    $vaultTag = [byte[]](1..32)
+
+    It 'rejects a signed flag with one changed byte' {
+        $flagBytes = New-OpenFlagBytes -VaultTag $vaultTag -Keys $keys
+        $flagBytes[0] = $flagBytes[0] -bxor 1
+
+        Test-OpenFlagBytes -FlagBytes $flagBytes -VaultTag $vaultTag -Keys $keys | Should Be $false
+    }
+
+    It 'rejects a flag of the wrong length' {
+        Test-OpenFlagBytes -FlagBytes ([byte[]](1, 2, 3)) -VaultTag $vaultTag -Keys $keys | Should Be $false
+    }
+}
+
+Describe 'Test-IsExistingLink' {
+    It 'is false for a path that does not exist' {
+        Test-IsExistingLink -Path (Join-Path $TestDrive 'nothing-here') | Should Be $false
+    }
+
+    It 'is true for a junction whose target was deleted' {
+        $target = Join-Path $TestDrive 'gone-target'
+        $link = Join-Path $TestDrive 'dangling-link'
+        New-Item -ItemType Directory -Path $target | Out-Null
+        New-Item -ItemType Junction -Path $link -Value $target | Out-Null
+        [System.IO.Directory]::Delete($target)
+
+        Test-IsExistingLink -Path $link | Should Be $true
+        [System.IO.Directory]::Delete($link)
+    }
+}
+
+Describe 'Protect-ConfigFolder with a linked root' {
+    It 'refuses to pack a config folder that is a junction' {
+        $target = Join-Path $TestDrive 'host-files'
+        $link = Join-Path $TestDrive 'linked-config'
+        New-TestConfigFolder -Path $target
+        New-Item -ItemType Junction -Path $link -Value $target | Out-Null
+
+        { Protect-ConfigFolder -ConfigDirectory $link -VaultPath (Join-Path $TestDrive 'linked.enc') -Keys (New-TestKeys) } |
+            Should Throw 'link'
+        # Removes only the junction itself, never the target's files.
+        [System.IO.Directory]::Delete($link)
     }
 }

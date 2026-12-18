@@ -29,7 +29,16 @@ function Remove-PortableDirectory {
         # rmdir /s removes the link itself and does not go inside it.
         # Locked files (e.g. held by a browser opened for login) are skipped, the rest is deleted.
         # Redirection inside cmd: native stderr in PowerShell 5.1 would become a terminating error.
-        & cmd.exe /d /c "rmdir /s /q `"$Path`" >nul 2>&1"
+        # The path goes through a variable: cmd expands a variable once, while a path written into
+        # the command line would have its own %NAME% parts expanded after the inside-root check above.
+        # Full path to cmd.exe: by bare name a cmd.exe planted in the current folder could run instead.
+        $env:CLAUDE_PENDRIVE_DELETE_TARGET = $Path
+        try {
+            & (Join-Path $env:SystemRoot 'System32\cmd.exe') /d /c 'rmdir /s /q "%CLAUDE_PENDRIVE_DELETE_TARGET%" >nul 2>&1'
+        }
+        finally {
+            Remove-Item -LiteralPath 'Env:\CLAUDE_PENDRIVE_DELETE_TARGET' -ErrorAction SilentlyContinue
+        }
     }
     return (-not (Test-Path -LiteralPath $Path))
 }

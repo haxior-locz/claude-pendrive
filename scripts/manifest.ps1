@@ -3,18 +3,21 @@
 
 $ClaudeExecutableRelativePath = 'claude-pendrive\claude.exe'
 
-# Folders the tool itself writes to during a session, plus the Windows system folder.
-$IgnoredRelativeFolders = @(
+# Expected to change between deploys: the encrypted saved login, and the Windows system folder.
+$IgnoredRelativePaths = @(
+    'claude-pendrive\config.enc',
+    'System Volume Information'
+)
+
+# Written only while a session runs and deleted when it ends cleanly. Found at home, each one
+# means an interrupted session or a planted file (e.g. a config\ with hooks), so it is reported.
+$SessionRelativePaths = @(
     'claude-pendrive\config',
     'claude-pendrive\config-guest',
     'claude-pendrive\tmp',
-    # Single files, matched exactly: the encrypted saved login, its pending write and the open-session flag.
-    'claude-pendrive\config.enc',
     'claude-pendrive\config.enc.new',
     'claude-pendrive\config.open',
-    'System Volume Information',
-    # Claude Code runs with the pendrive root as working directory and may keep project settings here.
-    '.claude'
+    'claude-pendrive\session.lock'
 )
 
 function Get-RelativePath {
@@ -27,11 +30,16 @@ function Get-RelativePath {
     return $FullPath.Substring($normalizedRoot.Length)
 }
 
+# Session files and a claude.exe left in the source folder (e.g. after a test run there) are not tool files:
+# deploying them would put a test login or an unchecked executable on the pendrive.
 function Get-ManagedRelativePaths {
     param([Parameter(Mandatory = $true)][string]$SourceDirectory)
 
     $relativePaths = @(Get-ChildItem -LiteralPath $SourceDirectory -Recurse -File | ForEach-Object {
         Get-RelativePath -FullPath $_.FullName -Root $SourceDirectory
+    } | Where-Object {
+        (-not (Test-IsSessionPath -RelativePath $_)) -and (-not (Test-IsUnderPath -RelativePath $_ -Path $IgnoredRelativePaths)) -and
+        ($_ -ne $ClaudeExecutableRelativePath)
     })
     return $relativePaths + $ClaudeExecutableRelativePath
 }
@@ -73,15 +81,35 @@ function Compare-FileHashes {
     }
 }
 
-function Test-IsIgnoredPath {
-    param([Parameter(Mandatory = $true)][string]$RelativePath)
+# True when $RelativePath is one of $Path or lies inside one of them.
+function Test-IsUnderPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$RelativePath,
+        [Parameter(Mandatory = $true)][string[]]$Path
+    )
 
-    foreach ($folder in $IgnoredRelativeFolders) {
-        if ($RelativePath -eq $folder -or $RelativePath.StartsWith($folder + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    foreach ($candidate in $Path) {
+        if ($RelativePath -eq $candidate -or $RelativePath.StartsWith($candidate + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
             return $true
         }
     }
     return $false
+}
+
+function Test-IsSessionPath {
+    param([Parameter(Mandatory = $true)][string]$RelativePath)
+    return (Test-IsUnderPath -RelativePath $RelativePath -Path $SessionRelativePaths)
+}
+
+# One row per session file or folder that exists, without listing what is inside.
+function Find-SessionLeftovers {
+    param([Parameter(Mandatory = $true)][string]$DriveRoot)
+
+    foreach ($relativePath in $SessionRelativePaths) {
+        if (Test-Path -LiteralPath (Join-Path $DriveRoot $relativePath)) {
+            [pscustomobject]@{ RelativePath = $relativePath; Status = 'LEFTOVER' }
+        }
+    }
 }
 
 function Find-UnexpectedFiles {
@@ -94,7 +122,10 @@ function Find-UnexpectedFiles {
     $allFiles = Get-ChildItem -LiteralPath $DriveRoot -Recurse -Force -File -ErrorAction SilentlyContinue
     foreach ($file in $allFiles) {
         $relativePath = Get-RelativePath -FullPath $file.FullName -Root $DriveRoot
-        if ((Test-IsIgnoredPath -RelativePath $relativePath) -or ($ManagedRelativePaths -contains $relativePath)) {
+        # Session paths are reported once by Find-SessionLeftovers.
+        if ((Test-IsUnderPath -RelativePath $relativePath -Path $IgnoredRelativePaths) -or
+            (Test-IsSessionPath -RelativePath $relativePath) -or
+            ($ManagedRelativePaths -contains $relativePath)) {
             continue
         }
         [pscustomobject]@{ RelativePath = $relativePath; Status = 'UNEXPECTED' }

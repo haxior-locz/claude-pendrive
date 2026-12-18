@@ -210,6 +210,25 @@ function Protect-VaultBytes {
     }
 }
 
+# Compares a MAC with $HmacSizeBytes bytes of $Bytes starting at $Offset.
+# Every byte is compared instead of stopping at the first difference, so timing reveals nothing.
+function Test-MacMatches {
+    param(
+        [byte[]]$ExpectedMac,
+        [byte[]]$Bytes,
+        [Parameter(Mandatory = $true)][int]$Offset
+    )
+
+    if (($Bytes.Length - $Offset) -ne $HmacSizeBytes) {
+        return $false
+    }
+    $difference = 0
+    for ($index = 0; $index -lt $HmacSizeBytes; $index++) {
+        $difference = $difference -bor ($ExpectedMac[$index] -bxor $Bytes[$Offset + $index])
+    }
+    return ($difference -eq 0)
+}
+
 function Test-VaultKeys {
     param(
         [byte[]]$VaultBytes,
@@ -218,12 +237,7 @@ function Test-VaultKeys {
 
     $authenticatedLength = $VaultBytes.Length - $HmacSizeBytes
     $expectedMac = Get-VaultMac -Bytes $VaultBytes -Count $authenticatedLength -MacKey $Keys.MacKey
-    # Compares every byte instead of stopping at the first difference, so timing reveals nothing.
-    $difference = 0
-    for ($index = 0; $index -lt $HmacSizeBytes; $index++) {
-        $difference = $difference -bor ($expectedMac[$index] -bxor $VaultBytes[$authenticatedLength + $index])
-    }
-    return ($difference -eq 0)
+    return (Test-MacMatches -ExpectedMac $expectedMac -Bytes $VaultBytes -Offset $authenticatedLength)
 }
 
 # Returns the keys when the password opens this file, otherwise $null.

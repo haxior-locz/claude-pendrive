@@ -31,13 +31,17 @@ $managedPaths = [string[]]@($expectedHashes.Keys)
 $actualHashes = Get-ManagedFileHashes -DriveRoot $driveRoot -RelativePaths $managedPaths
 
 $findings = @(Compare-FileHashes -Expected $expectedHashes -Actual $actualHashes | Where-Object { $_.Status -ne 'OK' })
+$findings += @(Find-SessionLeftovers -DriveRoot $driveRoot)
 $findings += @(Find-UnexpectedFiles -DriveRoot $driveRoot -ManagedRelativePaths $managedPaths)
 
 if ($findings.Count -eq 0) {
-    Write-Host 'Pendrive OK: all tool files match, no unexpected files.' -ForegroundColor Green
+    Write-Host 'Pendrive OK: all tool files match, no session leftovers, no unexpected files.' -ForegroundColor Green
     exit 0
 }
 
 Write-Host 'Pendrive needs attention:' -ForegroundColor Red
 $findings | Format-Table -AutoSize | Out-String | Write-Host
+if (@($findings | Where-Object { $_.Status -eq 'LEFTOVER' }).Count -gt 0) {
+    Write-Host 'LEFTOVER: a session was cut off or the file was planted. Look at it and delete it before the next start.cmd.' -ForegroundColor Yellow
+}
 exit 1

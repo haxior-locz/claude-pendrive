@@ -57,7 +57,10 @@ function Read-VaultPassword {
 
 # Exits the launcher after too many wrong passwords.
 function Request-ExistingVaultKeys {
-    param([Parameter(Mandatory = $true)][string]$VaultPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$VaultPath,
+        [Parameter(Mandatory = $true)][string]$ConfigDirectory
+    )
 
     $vaultBytes = [System.IO.File]::ReadAllBytes($VaultPath)
     for ($attempt = 1; $attempt -le $MaxPasswordAttempts; $attempt++) {
@@ -71,6 +74,9 @@ function Request-ExistingVaultKeys {
         Write-LauncherWarning "Wrong password ($attempt of $MaxPasswordAttempts)."
     }
     Write-LauncherError "Too many wrong passwords, not starting. Forgot it? Delete $VaultPath and log in again."
+    if (Test-Path -LiteralPath $ConfigDirectory) {
+        Write-LauncherWarning "$ConfigDirectory still holds unencrypted files of an earlier session. Start again with the right password, or delete that folder."
+    }
     exit 1
 }
 
@@ -118,7 +124,7 @@ function Close-TrustedConfig {
         return $false
     }
     # From here config.enc is the complete copy, so leftovers of config\ may simply be deleted.
-    if (Test-Path -LiteralPath $SessionPaths.OpenConfigFlag) {
+    if (Test-Path -LiteralPath $SessionPaths.OpenConfigFlag -PathType Leaf) {
         Remove-Item -LiteralPath $SessionPaths.OpenConfigFlag -Force
     }
     if (-not (Remove-PortableDirectory -Path $SessionPaths.ConfigDirectory -PortableRoot $SessionPaths.PortableRoot)) {
@@ -140,26 +146,34 @@ function Initialize-TrustedVault {
         exit 1
     }
 
+    Assert-NoLinkedVaultPaths -SessionPaths $SessionPaths
     Remove-PendingVaultFile -VaultPath $SessionPaths.VaultFile
-    $plainConfigState = Get-PlainConfigState -ConfigDirectory $SessionPaths.ConfigDirectory -VaultPath $SessionPaths.VaultFile -OpenFlagPath $SessionPaths.OpenConfigFlag
 
     if (Test-Path -LiteralPath $SessionPaths.VaultFile) {
-        $keys = Request-ExistingVaultKeys -VaultPath $SessionPaths.VaultFile
+        $keys = Request-ExistingVaultKeys -VaultPath $SessionPaths.VaultFile -ConfigDirectory $SessionPaths.ConfigDirectory
+        $plainConfigState = Get-PlainConfigState -ConfigDirectory $SessionPaths.ConfigDirectory -OpenFlagPath $SessionPaths.OpenConfigFlag -VaultPath $SessionPaths.VaultFile -Keys $keys
     }
     else {
-        if ($plainConfigState -eq $PlainConfigUnsaved) {
-            Write-LauncherInfo 'Found an unencrypted saved login from an older version. It gets encrypted with the new password.'
+        # Without config.enc no flag can be checked, so a config\ here may come from anyone.
+        # The only honest case is a first session cut off before its first save; its login is lost either way.
+        if (Test-Path -LiteralPath $SessionPaths.ConfigDirectory) {
+            Write-LauncherError "Found $($SessionPaths.ConfigDirectory) but no config.enc, not starting. If the first session was cut off, delete that folder and config.open and log in again. Otherwise it was not made by this tool: run check-pendrive.ps1 at home."
+            exit 1
         }
-        else {
-            Write-LauncherInfo 'First use: set a password now, then log in to Claude.'
-        }
+        Write-LauncherInfo 'First use: set a password now, then log in to Claude.'
         $keys = Request-NewVaultKeys
         if ($null -eq $keys) {
             Write-LauncherError 'Trusted mode needs a password, not starting.'
             exit 1
         }
+        $plainConfigState = $PlainConfigMissing
     }
 
+    if ($plainConfigState -eq $PlainConfigUntrusted) {
+        # Encrypting this folder would put files from another computer (hooks, settings) into the saved login.
+        Write-LauncherError "$($SessionPaths.ConfigDirectory) was not unpacked by this tool with your password, not starting. Look at it, delete it together with config.open, and run check-pendrive.ps1 at home: someone may have tampered with the pendrive."
+        exit 1
+    }
     if ($plainConfigState -eq $PlainConfigAlreadySaved) {
         Write-LauncherInfo 'Deleting unencrypted leftovers of the last session (config.enc already holds them).'
         Remove-PortableDirectory -Path $SessionPaths.ConfigDirectory -PortableRoot $SessionPaths.PortableRoot | Out-Null
@@ -198,19 +212,45 @@ function Open-TrustedConfig {
             exit 1
         }
     }
-    New-Item -ItemType File -Path $SessionPaths.OpenConfigFlag -Force | Out-Null
+    Write-OpenConfigFlag -Path $SessionPaths.OpenConfigFlag -VaultPath $SessionPaths.VaultFile -Keys $Keys
+}
+
+# A junction or symlink in place of config\, config.enc, config.open or config.enc.new would make
+# the launcher read, pack or delete files elsewhere on the host.
+function Assert-NoLinkedVaultPaths {
+    param([Parameter(Mandatory = $true)][hashtable]$SessionPaths)
+
+    $checkedPaths = @(
+        $SessionPaths.ConfigDirectory,
+        $SessionPaths.VaultFile,
+        $SessionPaths.OpenConfigFlag,
+        ($SessionPaths.VaultFile + $PendingVaultFileSuffix)
+    )
+    foreach ($path in $checkedPaths) {
+        if (Test-IsExistingLink -Path $path) {
+            Write-LauncherError "$path is a link to another place, not starting. Delete it and run check-pendrive.ps1 at home."
+            exit 1
+        }
+    }
+    foreach ($filePath in @($SessionPaths.VaultFile, $SessionPaths.OpenConfigFlag, ($SessionPaths.VaultFile + $PendingVaultFileSuffix))) {
+        if (Test-Path -LiteralPath $filePath -PathType Container) {
+            Write-LauncherError "$filePath is a folder instead of a file, not starting. Delete it and run check-pendrive.ps1 at home."
+            exit 1
+        }
+    }
 }
 
 # Guest mode never decrypts config.enc, so an unencrypted trusted login must not sit next to it on a foreign computer.
 function Assert-NoPlainTrustedConfig {
     param([Parameter(Mandatory = $true)][hashtable]$TrustedPaths)
 
-    $plainConfigState = Get-PlainConfigState -ConfigDirectory $TrustedPaths.ConfigDirectory -VaultPath $TrustedPaths.VaultFile -OpenFlagPath $TrustedPaths.OpenConfigFlag
-    if ($plainConfigState -eq $PlainConfigAlreadySaved) {
+    # Without the password a flag cannot be checked, so only a folder without a flag may be deleted here.
+    $plainConfigState = Get-PlainConfigState -ConfigDirectory $TrustedPaths.ConfigDirectory -OpenFlagPath $TrustedPaths.OpenConfigFlag
+    if (($plainConfigState -eq $PlainConfigAlreadySaved) -and (-not (Test-IsReparsePoint -Path $TrustedPaths.ConfigDirectory))) {
         Remove-PortableDirectory -Path $TrustedPaths.ConfigDirectory -PortableRoot $TrustedPaths.PortableRoot | Out-Null
     }
     if (Test-Path -LiteralPath $TrustedPaths.ConfigDirectory) {
-        Write-LauncherError 'An unencrypted saved login from an interrupted trusted session is on the pendrive. Run start.cmd on a trusted computer first, not starting.'
+        Write-LauncherError 'An unencrypted config folder of trusted mode is on the pendrive. Run start.cmd on a trusted computer first, not starting.'
         exit 1
     }
 }
@@ -218,14 +258,28 @@ function Assert-NoPlainTrustedConfig {
 $sessionPaths = Get-SessionPaths -PortableRoot $PSScriptRoot -Mode $Mode
 
 # The cleanup below would delete the config and temp files of a session that is still running.
-if (Test-ClaudeSessionRunning -ClaudeExecutable $sessionPaths.ClaudeExecutable) {
+# The lock also covers the launcher's own steps before and after claude.exe (unpacking, encrypting);
+# the process check also catches a claude.exe started from the pendrive without the launcher.
+# The stream stays open until this process ends.
+# A link in place of session.lock would make DeleteOnClose delete a file on the host.
+if (Test-IsExistingLink -Path $sessionPaths.SessionLockFile) {
+    Write-LauncherError "$($sessionPaths.SessionLockFile) is a link to another place, not starting. Delete it and run check-pendrive.ps1 at home."
+    exit 1
+}
+$sessionLock = Lock-PortableSession -LockPath $sessionPaths.SessionLockFile
+if (($null -eq $sessionLock) -or (Test-ClaudeSessionRunning -ClaudeExecutable $sessionPaths.ClaudeExecutable)) {
     Write-LauncherError 'Claude Code from this pendrive is already running in another window. Exit it first.'
     exit 1
 }
 
 # Leftovers of an interrupted session (pendrive pulled out, locked files) go before anything else,
 # also when the signature check below fails: a guest token must not stay on the pendrive.
-Invoke-SessionCleanup -PortableRoot $sessionPaths.PortableRoot | Out-Null
+if (-not (Invoke-SessionCleanup -PortableRoot $sessionPaths.PortableRoot)) {
+    # A session folder that cannot be deleted right after a start, with no session running,
+    # is either still held by a browser or was protected on purpose by another computer.
+    Write-LauncherError 'Leftovers of an earlier session could not be deleted, not starting. Close all browser windows and try again; if it keeps failing, run check-pendrive.ps1 at home: the pendrive may have been tampered with.'
+    exit 1
+}
 
 $vaultKeys = $null
 if ($Mode -eq $TrustedMode) {
@@ -282,6 +336,8 @@ finally {
     if ($isCleanupComplete -and $isConfigSecured) {
         Write-LauncherInfo 'Session files cleaned up. You can unplug the pendrive.'
     }
+    # Closing deletes session.lock (DeleteOnClose).
+    $sessionLock.Dispose()
 }
 
 if (-not ($isCleanupComplete -and $isConfigSecured)) {
