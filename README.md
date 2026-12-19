@@ -76,6 +76,7 @@ Does not protect against:
 - **A token stolen during a guest session.** `/logout` only deletes the local copy; the server keeps it valid until you revoke it on claude.ai. Malware running as the same user can also read the token from Claude Code's memory. The tool cannot detect a file being copied, and only Anthropic's server can invalidate a token.
 - **Weak passwords.** The minimum is 6 characters for convenience; the encryption is only as strong as the password.
 - **Traces Windows itself writes.** Windows PowerShell keeps its own technical files in `%LOCALAPPDATA%\Microsoft\Windows\PowerShell`, and Windows records that `claude.exe` ran (Prefetch, USB device history). None of it holds your token or conversations; it cannot be turned off.
+- **Memory and clipboard on the host.** Windows may write the session's memory, token included, to the page file or hibernation file. Anything you copy stays in the clipboard, and in clipboard history or cloud sync if they are on. If you use Git on the host yourself, Windows Credential Manager may keep your Git login. None of this can be cleaned up without administrator rights; use guest mode on computers you do not trust.
 - **Recovered deleted files.** Flash memory often keeps deleted data. A drive that once held a plain `config\` should be fully formatted (`Format-Volume -Full`) before it is trusted again.
 - School and company computers may block running programs from USB drives.
 
